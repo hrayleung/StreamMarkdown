@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Inspect toolchain
+        id: env
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          XCODE_BUILD="$(xcodebuild -version | tr '\n' '-' | tr -cs 'A-Za-z0-9._-' '-')"
+          echo "xcode_build=${XCODE_BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM
+        uses: actions/cache@v6
+        with:
+          path: |
+            .build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-${{ matrix.os }}-${{ steps.env.outputs.xcode_build }}-spm-${{ hashFiles('Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.os }}-${{ steps.env.outputs.xcode_build }}-spm-
+
+      - name: Validate package manifest
+        run: |
+          swift package dump-package > /dev/null
+          swift package resolve
+
+      - name: Build (Debug)
+        run: swift build --build-tests
+
+      - name: Run tests
+        # Sequential on purpose: several suites share singleton state.
+        run: swift test
+
+      - name: Build (Release)
+        run: swift build -c release
+
+  xcodebuild:
+    name: Xcode Build (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build package with xcodebuild
+        run: |
+          set -o pipefail
+          if command -v xcbeautify >/dev/null 2>&1; then
+            xcodebuild build \
+              -scheme StreamMarkdown-Package \
+              -destination "platform=macOS,arch=$(uname -m)" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+              | xcbeautify
+          else
+            xcodebuild build \
+              -scheme StreamMarkdown-Package \
+              -destination "platform=macOS,arch=$(uname -m)" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData"
+          fi
+
+  consumer-smoke-test:
+    name: Consumer Smoke Test (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run external consumer smoke test
+        run: ./.github/scripts/consumer-smoke-test.sh

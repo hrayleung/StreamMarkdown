@@ -1,0 +1,293 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version tag to publish (e.g. 0.1.0, 1.0.0, or 1.0.0-rc.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as a pre-release (auto-enabled for SemVer pre-release suffixes)'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Run full validation and tests without creating a tag or GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate Release Inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      version: ${{ steps.validate.outputs.version }}
+      is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
+      is_tag_push: ${{ steps.validate.outputs.is_tag_push }}
+      dry_run: ${{ steps.validate.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Validate version and tag state
+        id: validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$(printf '%s' "$INPUT_VERSION" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "error: version tag must not be empty" >&2
+            exit 1
+          fi
+
+          SEMVER_RE='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ! grep -qE "$SEMVER_RE" <<< "$TAG"; then
+            echo "error: '$TAG' is not a valid semantic version tag (e.g. 1.0.0, v1.0.0, 1.0.0-rc.1)" >&2
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+
+          IS_PRERELEASE="false"
+          case "$VERSION" in
+            *-*) IS_PRERELEASE="true" ;;
+          esac
+          if [ "${INPUT_PRERELEASE:-false}" = "true" ]; then
+            IS_PRERELEASE="true"
+          fi
+
+          case "$TAG" in
+            v*) ALT_TAG="${TAG#v}" ;;
+            *)  ALT_TAG="v${TAG}" ;;
+          esac
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${ALT_TAG}")" ]; then
+            echo "error: conflicting tag '$ALT_TAG' already exists on origin." >&2
+            echo "SPM treats '$TAG' and '$ALT_TAG' as ambiguous duplicates; use exactly one tag style." >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            IS_TAG_PUSH="false"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+
+            if [ "$IS_PRERELEASE" = "false" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "::warning::Dry run dispatched from '${GITHUB_REF}'; real stable releases must be dispatched from 'main'."
+              else
+                echo "error: stable releases must be dispatched from the 'main' branch." >&2
+                exit 1
+              fi
+            fi
+
+            if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+              echo "error: tag '$TAG' already exists on origin." >&2
+              exit 1
+            fi
+          else
+            IS_TAG_PUSH="true"
+            DRY_RUN="false"
+
+            # checkout on a tag push may only fetch the pushed tag ref, not
+            # refs/heads/main; fetch it explicitly before verifying ancestry.
+            git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+
+            if ! git rev-parse --verify --quiet origin/main >/dev/null; then
+              echo "error: unable to resolve origin/main; cannot verify release ancestry." >&2
+              exit 1
+            fi
+
+            if [ "$IS_PRERELEASE" = "false" ] && ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "error: stable release tag '$TAG' is not an ancestor of origin/main." >&2
+              echo "Stable releases must be tagged from the 'main' branch." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_tag_push=${IS_TAG_PUSH}"
+            echo "dry_run=${DRY_RUN}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Validated release input: tag=${TAG} version=${VERSION} is_prerelease=${IS_PRERELEASE} is_tag_push=${IS_TAG_PUSH} dry_run=${DRY_RUN}"
+
+  verify:
+    name: Verify (${{ matrix.os }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Validate package manifest
+        run: |
+          swift package dump-package > /dev/null
+          swift package resolve
+
+      - name: Run tests
+        run: swift test
+
+      - name: Build (Release)
+        run: swift build -c release
+
+      - name: Run external consumer smoke test
+        run: ./.github/scripts/consumer-smoke-test.sh
+
+      - name: Build package with xcodebuild
+        if: matrix.os == 'macos-26'
+        run: |
+          set -o pipefail
+          if command -v xcbeautify >/dev/null 2>&1; then
+            xcodebuild build \
+              -scheme StreamMarkdown-Package \
+              -destination "platform=macOS,arch=$(uname -m)" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+              | xcbeautify
+          else
+            xcodebuild build \
+              -scheme StreamMarkdown-Package \
+              -destination "platform=macOS,arch=$(uname -m)" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData"
+          fi
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          IS_TAG_PUSH: ${{ needs.validate.outputs.is_tag_push }}
+          DRY_RUN: ${{ needs.validate.outputs.dry_run }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: all validation and verification steps passed."
+            echo "No tag or GitHub Release will be created."
+            {
+              echo "## Release dry run: \`${TAG}\`"
+              echo ""
+              echo "All validation and verification jobs passed."
+              echo ""
+              echo "| Field | Value |"
+              echo "| --- | --- |"
+              echo "| Tag | \`${TAG}\` |"
+              echo "| Pre-release | \`${IS_PRERELEASE}\` |"
+              echo "| Target commit | \`${TARGET_SHA}\` |"
+              echo ""
+              echo "No tag or GitHub Release was created."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "error: release $TAG already exists." >&2
+            exit 1
+          fi
+
+          RELEASE_NOTES="$(cat <<EOF
+          ### Swift Package Manager
+
+          \`\`\`swift
+          dependencies: [
+              .package(url: "https://github.com/${REPO}.git", from: "${VERSION}")
+          ]
+          \`\`\`
+          EOF
+          )"
+
+          ARGS=(
+            "$TAG"
+            --title "$TAG"
+            --notes "$RELEASE_NOTES"
+            --generate-notes
+          )
+
+          if [ "$IS_TAG_PUSH" = "true" ]; then
+            ARGS+=(--verify-tag)
+          else
+            ARGS+=(--target "$TARGET_SHA")
+          fi
+
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            ARGS+=(--prerelease)
+          else
+            ARGS+=(--latest)
+          fi
+
+          gh release create "${ARGS[@]}"
+
+          RELEASE_URL="$(gh release view "$TAG" --json url --jq .url)"
+
+          {
+            echo "## Released \`${TAG}\`"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Tag | \`${TAG}\` |"
+            echo "| Commit | \`${TARGET_SHA}\` |"
+            echo "| Release | ${RELEASE_URL} |"
+            echo ""
+            echo "### Swift Package Manager"
+            echo ""
+            echo '```swift'
+            echo "dependencies: ["
+            echo "    .package(url: \"https://github.com/${REPO}.git\", from: \"${VERSION}\")"
+            echo "]"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
